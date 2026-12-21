@@ -250,7 +250,8 @@ fn session_tokens(lockfile: &Path) -> Result<Tokens, &'static str> {
 }
 
 struct Job { id: String, tries: u32, next: Instant, shard: Option<String> }
-struct NameJob { id: String, tries: u32, next: Instant, added: Instant, shard: String }
+struct NameJob { id: String, tries: u32, next: Instant, added: Instant, shard: String, at: u64 }
+fn epoch() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 /// The shortest time between two name lookups (the harness can shorten it to keep its runs quick).
 #[cfg(not(harness))]
 const NAMES_GAP_SECS: u64 = 15;
@@ -271,8 +272,23 @@ impl Collector {
         // games that turned out not to be scrims: never downloaded a second time
         let skipped: HashSet<String> = fs::read_to_string(dir.join("skipped.txt")).unwrap_or_default().lines().filter(|l| is_match_id(l)).map(String::from).collect();
         let c = Collector { dir, pos: 0, carry: Vec::new(), started: false, head: Vec::new(), region: None, release: None, build: None, changelist: None, queue: Vec::new(), known: skipped, sent, saved: 0, names: Vec::new(), names_sent, names_next: Instant::now(), log_path: PathBuf::new() };
-        // only matches saved from now on get their names looked up; older matches are left as they are
-        c
+        // only matches this tracker saved get their names looked up; if StratIQ was closed before that finished, it carries on (for a day)
+        let mut c = c; c.names_load(); c
+    }
+    /// names-todo.txt: "<match id> <server> <when saved>" for new matches still waiting for their names. Older matches are never added.
+    fn names_load(&mut self) {
+        let now = epoch();
+        for l in fs::read_to_string(self.dir.join("names-todo.txt")).unwrap_or_default().lines().take(20) {
+            let p: Vec<&str> = l.split_whitespace().collect();
+            if p.len() != 3 || !is_match_id(p[0]) || !is_shard(p[1].as_bytes()) { continue; }
+            let Ok(at) = p[2].parse::<u64>() else { continue };
+            if at > now || now - at > 24 * 3600 || self.names_of(p[0]).exists() || self.names.iter().any(|n| n.id == p[0]) { continue; }
+            self.names.push(NameJob { id: p[0].to_string(), tries: 0, next: Instant::now(), added: Instant::now(), shard: p[1].to_string(), at });
+        }
+    }
+    fn names_keep(&self) {
+        let out: String = self.names.iter().map(|n| format!("{} {} {}\n", n.id, n.shard, n.at)).collect();
+        let _ = fs::write(self.dir.join("names-todo.txt"), out);
     }
     fn file_of(&self, id: &str) -> PathBuf { self.dir.join("SavedLogs").join(format!("{}.json", id)) }
     fn names_of(&self, id: &str) -> PathBuf { self.dir.join("SavedLogs").join(format!("{}.names", id)) }
@@ -363,7 +379,7 @@ impl Collector {
                 if !tokens.subject.is_empty() {
                     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(self.dir.join("by.txt")) { let _ = writeln!(f, "{} {}", canon, tokens.subject); }
                 }
-                if !self.names_of(&canon).exists() && !self.names.iter().any(|n| n.id == canon) { self.names.insert(0, NameJob { id: canon.clone(), tries: 0, next: now, added: now, shard: region.clone() }); }
+                if !self.names_of(&canon).exists() && !self.names.iter().any(|n| n.id == canon) { self.names.insert(0, NameJob { id: canon.clone(), tries: 0, next: now, added: now, shard: region.clone(), at: epoch() }); self.names_keep(); }
                 self.known.insert(canon);
                 self.queue.remove(i);
                 self.saved += 1;
@@ -382,6 +398,12 @@ impl Collector {
     /// Step 6: one name lookup, for the first match that needs one. None when there was nothing to do.
     /// The same request the game makes to show names (PUT /name-service/v2/players with the player IDs): it only reads.
     fn poll_names(&mut self, paths: &Paths, now: Instant) -> Option<&'static str> {
+        let before = self.names.len();
+        let r = self.ask_names(paths, now);
+        if self.names.len() != before { self.names_keep(); }
+        r
+    }
+    fn ask_names(&mut self, paths: &Paths, now: Instant) -> Option<&'static str> {
         if now < self.names_next { return None; }                          // at least 15 seconds between two name lookups
         let i = self.names.iter().position(|j| j.next <= now)?;
         let (region, version) = match (&self.release, &self.build, &self.changelist) {
