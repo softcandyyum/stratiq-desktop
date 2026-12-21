@@ -1,11 +1,11 @@
 // StratIQ for Windows: a window onto https://stratiq.win.
 // The Riot API key never ships in the app. Only StratIQ and Riot sign-in pages open inside the window; every other link
 // opens in your normal browser.
-// The app keeps itself up to date (signed updates from its own GitHub releases).
+// The app looks for its own signed updates (GitHub releases) and installs one when Update is clicked in Settings.
 // The one other thing it does on this PC is the match collector below, and only after it is switched on in the app:
 // it saves the match report of games played here and hands the saved file to the StratIQ page. The page can ask for
-// three things, by "opening" an address the app catches before it goes anywhere: collector on, collector off, and
-// "got that match". The page has no other access to this PC (no Tauri APIs are enabled for it).
+// these things, by "opening" an address the app catches before it goes anywhere: collector on, collector off, "got that match",
+// check for an update and install it. The page has no other access to this PC (no Tauri APIs are enabled for it).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::{Arc, Mutex};
@@ -500,6 +500,38 @@ fn desktop_request(url: &Url) -> Option<String> {
 }
 
 // waits on a plain thread, so no extra async library is needed
+// ── Updates ── what the Settings page shows: (state, newest version). States: idle, checking, latest, available, installing, error.
+static UPDATE: Mutex<(&'static str, String)> = Mutex::new(("idle", String::new()));
+fn set_update(state: &'static str, next: &str) {
+    if let Ok(mut u) = UPDATE.lock() {
+        *u = (state, next.chars().filter(|c| c.is_ascii_alphanumeric() || ".-+".contains(*c)).take(24).collect());
+    }
+}
+/// Looks for a newer StratIQ app. It is only downloaded and installed when the Update button was clicked; then the app restarts.
+/// Updates are signed: anything not signed with the StratIQ key is refused.
+async fn run_update(app: tauri::AppHandle, install: bool) {
+    if let Ok(mut u) = UPDATE.lock() {
+        if u.0 == "checking" || u.0 == "installing" {
+            return; // one at a time
+        }
+        u.0 = if install { "installing" } else { "checking" };
+    }
+    let Ok(updater) = app.updater() else { return set_update("error", "") };
+    match updater.check().await {
+        Ok(Some(update)) => {
+            if !install {
+                return set_update("available", &update.version);
+            }
+            if update.download_and_install(|_, _| {}, || {}).await.is_ok() {
+                app.restart();
+            }
+            set_update("error", "");
+        }
+        Ok(None) => set_update("latest", ""),
+        Err(_) => set_update("error", ""),
+    }
+}
+
 async fn tokio_sleep(d: std::time::Duration) {
     let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(d)).await;
 }
@@ -535,6 +567,9 @@ fn main() {
                         match req.as_str() {
                             "on" => collector::set_on(&dir_nav, true),
                             "off" => collector::set_on(&dir_nav, false),
+                            "update-check" | "update-install" => {
+                                tauri::async_runtime::spawn(run_update(handle.clone(), req == "update-install"));
+                            }
                             other => {
                                 if let Some(id) = other.strip_prefix("ack/") {
                                     if let Ok(mut list) = acks_nav.lock() {
@@ -597,6 +632,10 @@ fn main() {
                     }
                     let state = format!("window.stratiqDesktop&&window.stratiqDesktop.state({{on:{},status:'{}',saved:{}}})", on, status, col.saved);
                     let _ = win.eval(state.as_str());
+                    if let Ok(u) = UPDATE.lock() {
+                        let js = format!("window.stratiqDesktop&&window.stratiqDesktop.app&&window.stratiqDesktop.app({{version:'{}',update:'{}',next:'{}'}})", handle_bg.package_info().version, u.0, u.1);
+                        let _ = win.eval(js.as_str());
+                    }
                     if !on || offered.as_ref().map(|o| o.1.elapsed().as_secs() < 120).unwrap_or(false) {
                         continue; // one saved match at a time; offered again if the page hasn't confirmed it after two minutes
                     }
@@ -625,18 +664,11 @@ fn main() {
                 }
             });
 
-            // Auto-update: look for a newer StratIQ app when it opens and every few hours after. Updates are signed;
-            // anything not signed with the StratIQ key is refused. A found update installs itself and the app restarts.
+            // Look for a newer StratIQ app when it opens and every few hours after. Nothing is installed until Update is clicked in Settings.
             let updater_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    if let Ok(updater) = updater_handle.updater() {
-                        if let Ok(Some(update)) = updater.check().await {
-                            if update.download_and_install(|_, _| {}, || {}).await.is_ok() {
-                                updater_handle.restart();
-                            }
-                        }
-                    }
+                    run_update(updater_handle.clone(), false).await;
                     tokio_sleep(std::time::Duration::from_secs(4 * 3600)).await;
                 }
             });
