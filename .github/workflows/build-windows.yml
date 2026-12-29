@@ -83,6 +83,24 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npx --yes @tauri-apps/cli@2 build
 
+      # An app only installs updates signed with the key it was built to trust. Stop here if the two don't match,
+      # because installed apps would refuse the update without saying why.
+      - name: Check the update key
+        shell: bash
+        run: |
+          cat > keycheck.cjs <<'JS'
+          const fs = require('fs'), path = require('path');
+          const id = text => Buffer.from(text.split('\n')[1].trim(), 'base64').subarray(2, 10).reverse().toString('hex').toUpperCase();
+          const un = b64 => Buffer.from(b64.trim(), 'base64').toString('utf8');
+          const dir = 'src-tauri/target/release/bundle/nsis', sig = fs.readdirSync(dir).find(f => f.endsWith('.exe.sig'));
+          if (!sig) { console.log('::error::Not published. The installer was not signed. Check the TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD secrets.'); process.exit(1); }
+          const conf = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8').replace(/^\uFEFF/, ''));
+          const trusts = id(un(conf.plugins.updater.pubkey)), signed = id(un(fs.readFileSync(path.join(dir, sig), 'utf8')));
+          if (trusts !== signed) { console.log(`::error::Not published. The app trusts update key ${trusts}, but this build was signed with ${signed}. Put the private key that belongs to ${trusts} in the TAURI_SIGNING_PRIVATE_KEY secret, and its password in TAURI_SIGNING_PRIVATE_KEY_PASSWORD.`); process.exit(1); }
+          console.log(`Update key ${trusts} matches.`);
+          JS
+          node keycheck.cjs
+
       # latest.json tells installed apps which version is newest, where to download it, and its signature
       - name: Write the update file
         shell: pwsh
@@ -91,8 +109,7 @@ jobs:
           $exe = Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
           $sigFile = "$($exe.FullName).sig"
           if (-not (Test-Path $sigFile)) {
-            if ('${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}' -eq 'true') { Write-Host "::error::The installer was not signed, so publishing it would stop auto-update for everyone. Check the two TAURI_SIGNING secrets."; exit 1 }
-            Write-Host "::warning::No signature file - this build won't auto-update"; exit 0
+            Write-Host "::error::The installer was not signed, so publishing it would stop auto-update for everyone. Check the two TAURI_SIGNING secrets."; exit 1
           }
           $url = "https://github.com/${{ github.repository }}/releases/download/v$v/$($exe.Name -replace ' ', '.')"
           $entry = @{ signature = (Get-Content $sigFile -Raw).Trim(); url = $url }
