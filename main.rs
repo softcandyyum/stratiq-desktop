@@ -28,8 +28,8 @@ mod collector {
 //   4. download each of those match reports once, from the same Riot address the game used
 //   5. if it isn't a scrim (custom game or Premier), throw it away and remember not to ask again; otherwise
 //      save it, untouched, as SavedLogs/<match id>.json
-//   6. if a new match's report came without names, look up those players' Riot IDs the way the game itself does
-//      for its match history, and save that answer next to it as SavedLogs/<match id>.names (new matches only)
+//   6. if a new match's report came without names, look up ONLY the players this PC hasn't seen before (names-seen.txt),
+//      the way the game does for its match history, and save the answer as SavedLogs/<match id>.names. A name is asked for once a month at most.
 // It never asks Riot for a list of matches, never touches the game's memory or files, and changes nothing.
 // The tokens stay in this process: they are sent to 127.0.0.1 and to pd.<region>.a.pvp.net and nowhere else, and are never written to disk.
 // Uses only the standard library; the two web requests go through the curl.exe that ships with Windows.
@@ -70,8 +70,16 @@ pub fn find_match_ids(log: &[u8]) -> Vec<String> {
     }
     out
 }
-/// The only servers the tracker uses: pd.<name>.a.pvp.net for na (also LATAM and Brazil), eu, ap, kr and pbe. Any other is ignored.
-fn is_shard(r: &[u8]) -> bool { matches!(r, b"na" | b"eu" | b"ap" | b"kr" | b"pbe") }
+/// The tournament client's server: "tournament" (a number may follow, as there are several Tournament Realms).
+fn is_tournament(r: &[u8]) -> bool { r.len() <= 14 && r.strip_prefix(b"tournament").map(|n| n.iter().all(u8::is_ascii_digit)).unwrap_or(false) }
+/// The only servers the tracker uses: pd.<name>.a.pvp.net for na (also LATAM and Brazil), eu, ap, kr, pbe and the tournament client's. Any other is ignored.
+fn is_shard(r: &[u8]) -> bool { matches!(r, b"na" | b"eu" | b"ap" | b"kr" | b"pbe") || is_tournament(r) }
+/// The server name in the log's last request for a match, when it isn't one the tracker uses. Only the name, for finding out what a new client calls its server.
+pub fn other_server(log: &[u8], id: &str) -> Option<String> {
+    let i = find(log, format!("/match-details/v1/matches/{}", id).as_bytes(), 0)?;
+    let from = log[..i].iter().rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'.' || *b == b'-')).map(|p| p + 1).unwrap_or(0);
+    let h = text(&log[from..i]); if h.contains('.') && h.len() <= 80 { Some(h) } else { None }
+}
 /// The server a match was asked from: the last address in the log for that match.
 pub fn shard_of(log: &[u8], id: &str) -> Option<String> {
     let tail = format!(".a.pvp.net/match-details/v1/matches/{}", id);
@@ -212,7 +220,16 @@ fn curl_get(url: &str, lines: &[String], insecure: bool) -> Option<(u16, Vec<u8>
     Some((code, body[..cut].to_vec()))
 }
 
-pub struct Paths { pub lockfile: PathBuf, pub log: PathBuf }
+pub struct Paths { pub lockfile: PathBuf, pub esports: Option<PathBuf>, pub log: PathBuf }
+impl Paths {
+    /// Sign-ins to try for a server, best first. The tournament client is a Riot Client of its own ("Riot Client (Esports)") with its own account.
+    fn sign_ins(&self, shard: &str) -> Vec<&Path> {
+        let mut v: Vec<&Path> = vec![&self.lockfile];
+        if let Some(e) = &self.esports { if is_tournament(shard.as_bytes()) { v.insert(0, e); } else { v.push(e); } }
+        v
+    }
+}
+fn esports_folder(n: &str) -> bool { let n = n.to_ascii_lowercase(); n.contains("esports") || n.contains("tournament") }
 /// The most recently written <dir>/<folder>/<rest> among the folders whose name fits.
 pub fn newest_in(dir: &Path, fits: impl Fn(&str) -> bool, rest: &[&str]) -> Option<PathBuf> {
     fs::read_dir(dir).ok()?.flatten().filter(|e| fits(&e.file_name().to_string_lossy())).filter_map(|e| {
@@ -222,12 +239,13 @@ pub fn newest_in(dir: &Path, fits: impl Fn(&str) -> bool, rest: &[&str]) -> Opti
 }
 pub fn game_paths() -> Option<Paths> {
     #[cfg(harness)]
-    if let (Ok(l), Ok(g)) = (std::env::var("STRATIQ_TEST_LOCKFILE"), std::env::var("STRATIQ_TEST_LOG")) { return Some(Paths { lockfile: l.into(), log: g.into() }); }
+    if let (Ok(l), Ok(g)) = (std::env::var("STRATIQ_TEST_LOCKFILE"), std::env::var("STRATIQ_TEST_LOG")) { return Some(Paths { lockfile: l.into(), esports: None, log: g.into() }); }
     let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    // The tournament client may keep its own folders next to the usual ones ("VALORANT…", "Riot Games\\…"): use whichever is in use now.
+    // The tournament client signs in through its own folder ("Riot Games\\Riot Client (Esports)") and writes the same game log ("VALORANT\\Saved\\Logs").
     let games = base.join("Riot Games");
     Some(Paths {
-        lockfile: newest_in(&games, |_| true, &["Config", "lockfile"]).unwrap_or_else(|| games.join("Riot Client").join("Config").join("lockfile")),
+        lockfile: newest_in(&games, |n| !esports_folder(n), &["Config", "lockfile"]).unwrap_or_else(|| games.join("Riot Client").join("Config").join("lockfile")),
+        esports: newest_in(&games, esports_folder, &["Config", "lockfile"]),
         log: newest_in(&base, |n| n.to_ascii_lowercase().starts_with("valorant"), &["Saved", "Logs", "ShooterGame.log"]).unwrap_or_else(|| base.join("VALORANT").join("Saved").join("Logs").join("ShooterGame.log")),
     })
 }
@@ -249,6 +267,13 @@ fn session_tokens(lockfile: &Path) -> Result<Tokens, &'static str> {
     Ok(Tokens { access, entitlement, subject })
 }
 
+/// The first sign-in that answers.
+fn tokens_for(paths: &Paths, shard: &str) -> Result<Tokens, &'static str> {
+    let mut why = "no-client";
+    for f in paths.sign_ins(shard) { match session_tokens(f) { Ok(t) => return Ok(t), Err(e) => why = e } }
+    Err(why)
+}
+
 struct Job { id: String, tries: u32, next: Instant, shard: Option<String> }
 struct NameJob { id: String, tries: u32, next: Instant, added: Instant, shard: String, at: u64 }
 fn epoch() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
@@ -257,10 +282,81 @@ fn epoch() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_
 const NAMES_GAP_SECS: u64 = 15;
 #[cfg(harness)]
 const NAMES_GAP_SECS: u64 = 3;
+/// names-seen.txt: "<player id> <when> <name#tag>", one line per player.
+fn load_name_cache(dir: &Path) -> std::collections::HashMap<String, (u64, String)> {
+    let raw = fs::read(dir.join("names-seen.txt")).unwrap_or_default();
+    if raw.len() > 8 * 1024 * 1024 { return Default::default(); }
+    String::from_utf8_lossy(&raw).lines().filter_map(|l| {
+        let mut p = l.splitn(3, ' ');
+        let (id, at, name) = (p.next()?, p.next()?.parse::<u64>().ok()?, p.next()?.trim());
+        if is_match_id(id) && name_ok(name) { Some((id.to_string(), (at, name.to_string()))) } else { None }
+    }).take(NAMES_MAX).collect()
+}
+const NAMES_MAX: usize = 50_000;
+/// How long a looked-up name is trusted before it is asked for again (people can change theirs).
+const NAME_DAYS: u64 = 30;
+fn name_ok(n: &str) -> bool { !n.is_empty() && n.chars().count() <= 40 && !n.chars().any(char::is_control) }
+fn json_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2); out.push('"');
+    for c in s.chars() { match c { '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"), c if (c as u32) < 0x20 => out.push(' '), c => out.push(c) } }
+    out.push('"'); out
+}
+/// The JSON string starting at the quote `b[at]`: its text with escapes undone, and where it ends.
+fn json_text(b: &[u8], at: usize) -> Option<(String, usize)> {
+    let (mut v, mut i): (Vec<u8>, usize) = (Vec::new(), at + 1);
+    let hex = |i: usize| b.get(i..i + 4).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u32::from_str_radix(h, 16).ok());
+    loop {
+        match *b.get(i)? {
+            b'"' => return Some((String::from_utf8_lossy(&v).into_owned(), i + 1)),
+            b'\\' => {
+                let e = *b.get(i + 1)?; i += 2;
+                match e {
+                    b'n' | b'r' | b't' | b'b' | b'f' => v.push(b' '),
+                    b'u' => {
+                        let mut c = hex(i)?; i += 4;
+                        if (0xD800..0xDC00).contains(&c) && b.get(i) == Some(&b'\\') && b.get(i + 1) == Some(&b'u') {
+                            if let Some(d) = hex(i + 2).filter(|d| (0xDC00..0xE000).contains(d)) { c = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00); i += 6; }
+                        }
+                        v.extend_from_slice(char::from_u32(c).unwrap_or('\u{FFFD}').to_string().as_bytes());
+                    }
+                    e => v.push(e),
+                }
+            }
+            c => { v.push(c); i += 1; }
+        }
+    }
+}
+/// Riot's name-service answer: [ { "Subject":.., "GameName":.., "TagLine":.. }, .. ] → (subject, game, tag) each.
+fn parse_names(b: &[u8]) -> Vec<(String, String, String)> {
+    let (mut out, mut cur, mut key, mut i) = (Vec::new(), (String::new(), String::new(), String::new()), String::new(), 0);
+    while i < b.len() && out.len() < 60 {
+        match b[i] {
+            b'{' => { cur = Default::default(); key.clear(); i += 1; }
+            b'}' => { if !cur.0.is_empty() { out.push(std::mem::take(&mut cur)); } key.clear(); i += 1; }
+            b'"' => {
+                let Some((v, next)) = json_text(b, i) else { break }; i = next;
+                let is_key = b[i..].iter().find(|c| !c.is_ascii_whitespace()) == Some(&b':');
+                if is_key { key = v; } else { match key.as_str() { "Subject" => cur.0 = v, "GameName" => cur.1 = v, "TagLine" => cur.2 = v, _ => {} } key.clear(); }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+/// When the game started, in seconds, from the match report.
+fn started_at(body: &[u8]) -> Option<u64> {
+    let key = b"\"gameStartMillis\""; let mut i = find(body, key, 0)? + key.len();
+    while matches!(body.get(i), Some(b' ' | b':' | b'\n' | b'\r' | b'\t')) { i += 1; }
+    text(take_while(body, i, |b| b.is_ascii_digit())).parse::<u64>().ok().map(|ms| ms / 1000)
+}
+/// Only new games count: one that started more than this long before the tracker was switched on is left alone.
+const BEFORE_ON_SECS: u64 = 90 * 60;
 pub struct Collector {
     dir: PathBuf, pos: u64, carry: Vec<u8>, started: bool, head: Vec<u8>,
     region: Option<String>, release: Option<String>, build: Option<String>, changelist: Option<String>,
     queue: Vec<Job>, known: HashSet<String>, sent: HashSet<String>, pub saved: usize,
+    name_cache: std::collections::HashMap<String, (u64, String)>, cache_dirty: bool,
+    later: std::collections::HashMap<String, (u32, Instant)>,
     names: Vec<NameJob>, names_sent: HashSet<String>, names_next: Instant, log_path: PathBuf,
 }
 impl Collector {
@@ -269,9 +365,12 @@ impl Collector {
         let _ = fs::create_dir_all(dir.join("SavedLogs"));
         let sent = fs::read_to_string(dir.join("sent.txt")).unwrap_or_default().lines().filter(|l| is_match_id(l)).map(String::from).collect();
         let names_sent = fs::read_to_string(dir.join("names-sent.txt")).unwrap_or_default().lines().filter(|l| is_match_id(l)).map(String::from).collect();
+        let name_cache = load_name_cache(&dir);
         // games that turned out not to be scrims: never downloaded a second time
         let skipped: HashSet<String> = fs::read_to_string(dir.join("skipped.txt")).unwrap_or_default().lines().filter(|l| is_match_id(l)).map(String::from).collect();
-        let c = Collector { dir, pos: 0, carry: Vec::new(), started: false, head: Vec::new(), region: None, release: None, build: None, changelist: None, queue: Vec::new(), known: skipped, sent, saved: 0, names: Vec::new(), names_sent, names_next: Instant::now(), log_path: PathBuf::new() };
+        let c = Collector { dir, pos: 0, carry: Vec::new(), started: false, head: Vec::new(), region: None, release: None, build: None, changelist: None, queue: Vec::new(), known: skipped, sent, saved: 0, names: Vec::new(), names_sent, names_next: Instant::now(), log_path: PathBuf::new(), name_cache, cache_dirty: false, later: Default::default() };
+        for e in fs::read_dir(c.dir.join("SavedLogs")).into_iter().flatten().flatten() { if e.file_name().to_string_lossy().ends_with(".part") { let _ = fs::remove_file(e.path()); } }      // half-written files from a crash
+        let _ = fs::remove_file(c.dir.join("names-cache.json"));
         // only matches this tracker saved get their names looked up; if StratIQ was closed before that finished, it carries on (for a day)
         let mut c = c; c.names_load(); c
     }
@@ -319,12 +418,21 @@ impl Collector {
         if self.build.is_none() { self.build = build; }
         if self.changelist.is_none() { self.changelist = cl; }
         for id in find_match_ids(&chunk) {
-            if shard_of(&chunk, &id).is_none() { continue; }                 // not on one of the five servers
+            if shard_of(&chunk, &id).is_none() { self.note_server(&chunk, &id); continue; }      // not on one of its servers: nothing is asked for
             if self.queue.len() < 200 && self.known.insert(id.clone()) && !self.file_of(&id).exists() { self.queue.push(Job { shard: shard_of(&chunk, &id), id, tries: 0, next: Instant::now() }); }
         }
         let keep = chunk.len().min(200);                                    // an address cut in half by the read is finished on the next one
         self.carry = chunk[chunk.len() - keep..].to_vec();
         Ok(())
+    }
+
+    /// other-servers.txt: names of servers the tracker saw in the log but doesn't use (at most 10, names only).
+    fn note_server(&self, chunk: &[u8], id: &str) {
+        let Some(h) = other_server(chunk, id) else { return };
+        let f = self.dir.join("other-servers.txt");
+        let had = fs::read_to_string(&f).unwrap_or_default();
+        if had.lines().count() >= 10 || had.lines().any(|l| l == h) { return; }
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(f) { let _ = writeln!(f, "{}", h); }
     }
 
     /// One look at the log and at most one download. Returns a short status word for the app to show.
@@ -340,7 +448,7 @@ impl Collector {
             (Some(r), Some(rel), Some(b), Some(c)) => (r.clone(), format!("{}-shipping-{}-{}", rel, b, c)),
             _ => return "waiting",
         };
-        let tokens = match session_tokens(&paths.lockfile) { Ok(t) => t, Err(e) => { self.queue[i].next = now + Duration::from_secs(20); return e; } };
+        let tokens = match tokens_for(&paths, &region) { Ok(t) => t, Err(e) => { self.queue[i].next = now + Duration::from_secs(20); return e; } };
         let id = self.queue[i].id.clone();
         #[allow(unused_mut)]
         let (mut url, mut insecure) = (format!("https://pd.{}.a.pvp.net/match-details/v1/matches/{}", region, id), false);
@@ -356,12 +464,15 @@ impl Collector {
         ];
         let got = curl_get(&url, &headers, insecure);
         self.queue[i].tries += 1;
+        let n = self.queue[i].tries as u64;
+        // quick at first (a report isn't ready the moment a game ends), then slower and slower for a few hours
         let (wait, limit) = match &got {
             Some((200, body)) if body.len() > 200 && body.first() == Some(&b'{') && body.iter().rev().find(|b| !b.is_ascii_whitespace()) == Some(&b'}') && find(body, b"\"matchInfo\"", 0).is_some() => {
                 // step 5: save under the match's own ID, exactly as it arrived
                 let head = text(&body[..body.len().min(4096)]);
                 let canon = json_str(&head, "matchId").filter(|s| is_match_id(s)).unwrap_or_else(|| id.clone());
-                if !is_scrim(body) {                                       // ranked and the like: thrown away here. Not saved, no name lookup, never sent
+                let old = started_at(body).map(|at| at + BEFORE_ON_SECS < on_since(&self.dir)).unwrap_or(false);
+                if old || !is_scrim(body) {                                // ranked and the like, and games from before the tracker was switched on: thrown away here. Not saved, no name lookup, never sent
                     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(self.dir.join("skipped.txt")) { let _ = writeln!(f, "{}", id); }
                     self.known.insert(canon);
                     self.queue.remove(i);
@@ -385,10 +496,10 @@ impl Collector {
                 self.saved += 1;
                 return "saved";
             }
-            Some((404, _)) => (5, 12),                    // the report isn't ready the moment a game ends
-            Some((429, _)) => (60, 6),
-            Some((400, _)) | Some((401, _)) | Some((403, _)) => (30, 4),
-            _ => (15, 6),
+            Some((404, _)) => (if n < 12 { 5 } else if n < 22 { 60 } else { 600 }, 40),
+            Some((429, _)) => ((60 * n).min(1800), 14),
+            Some((400, _)) | Some((401, _)) | Some((403, _)) => (if n < 4 { 30 } else { 900 }, 12),
+            _ => (if n < 6 { 15 } else { 300 }, 40),
         };
         if self.queue[i].tries >= limit { let gone = self.queue.remove(i); self.known.remove(&gone.id); return "gave-up"; }      // tried again if the game asks for it in a later session
         self.queue[i].next = now + Duration::from_secs(wait);
@@ -415,14 +526,20 @@ impl Collector {
         if !names_missing(&body) { self.names.remove(i); return None; }      // the report has its names: no call at all
         let subs = subjects_in(&body);
         if subs.is_empty() { self.names.remove(i); return None; }
-        let tokens = match session_tokens(&paths.lockfile) { Ok(t) => t, Err(e) => { self.names[i].next = now + Duration::from_secs(20); return Some(e); } };
+        let old = epoch().saturating_sub(NAME_DAYS * 86400);
+        let need: Vec<String> = subs.iter().filter(|s| self.name_cache.get(*s).map(|n| n.0 < old).unwrap_or(true)).cloned().collect();
+        if need.is_empty() {                                               // every player is already in this PC's cache: no request at all
+            if self.write_names_from_cache(&id, &subs) { self.names.remove(i); return Some("named"); }
+            self.names.remove(i); return None;
+        }
+        let tokens = match tokens_for(paths, &region) { Ok(t) => t, Err(e) => { self.names[i].next = now + Duration::from_secs(20); return Some(e); } };
         #[allow(unused_mut)]
         let (mut url, mut insecure) = (format!("https://pd.{}.a.pvp.net/name-service/v2/players", region), false);
         #[cfg(harness)]
-        println!("ask {}", url);
+        println!("ask {} for {}", url, need.len());
         #[cfg(harness)]
         if let Ok(base) = std::env::var("STRATIQ_TEST_PD") { url = format!("{}/name-service/v2/players", base); insecure = true; }
-        let ids = subs.iter().map(|s| format!("\\\"{}\\\"", s)).collect::<Vec<_>>().join(",");
+        let ids = need.iter().map(|s| format!("\\\"{}\\\"", s)).collect::<Vec<_>>().join(",");
         let lines = [
             "request = \"PUT\"".to_string(),
             format!("data-raw = \"[{}]\"", ids),
@@ -436,6 +553,10 @@ impl Collector {
         self.names_next = now + Duration::from_secs(NAMES_GAP_SECS);
         match curl_get(&url, &lines, insecure) {
             Some((200, ans)) if ans.len() < 256 * 1024 && ans.first() == Some(&b'[') && ans.iter().rev().find(|b| !b.is_ascii_whitespace()) == Some(&b']') => {
+                for (sub, g, t) in parse_names(&ans) { if is_match_id(&sub) && !g.is_empty() { self.cache_put(sub, if t.is_empty() { g } else { format!("{}#{}", g, t) }); } }
+                self.save_name_cache();
+                if self.write_names_from_cache(&id, &subs) { self.names.remove(i); return Some("named"); }
+                // couldn't write the merged file: fall back to saving Riot's answer as-is
                 let tmp = self.dir.join("SavedLogs").join(format!("{}.names.part", id));
                 if fs::write(&tmp, &ans).is_ok() && fs::rename(&tmp, self.names_of(&id)).is_ok() { self.names.remove(i); return Some("named"); }
                 let _ = fs::remove_file(&tmp);
@@ -443,8 +564,38 @@ impl Collector {
             Some((429, _)) => { self.names[i].next = now + Duration::from_secs(60); return Some("waiting"); }
             _ => {}
         }
-        if self.names[i].tries >= 4 { self.names.remove(i); } else { self.names[i].next = now + Duration::from_secs(20); }
+        let n = self.names[i].tries;
+        if n >= 12 { self.names.remove(i); self.write_names_from_cache(&id, &subs); }      // no answer for over an hour: at least the names this PC already knows
+        else { self.names[i].next = now + Duration::from_secs(if n < 4 { 20 } else { 600 }); }
         Some("waiting")
+    }
+    fn cache_put(&mut self, id: String, full: String) {
+        if !name_ok(&full) || !is_match_id(&id) { return; }
+        if !self.name_cache.contains_key(&id) && self.name_cache.len() >= NAMES_MAX {        // full: the longest unseen tenth makes room
+            let mut at: Vec<u64> = self.name_cache.values().map(|v| v.0).collect(); at.sort_unstable();
+            let line = at[at.len() / 10]; self.name_cache.retain(|_, v| v.0 > line);
+            if self.name_cache.len() >= NAMES_MAX { self.name_cache.clear(); }
+        }
+        self.name_cache.insert(id, (epoch(), full)); self.cache_dirty = true;
+    }
+    fn save_name_cache(&mut self) {
+        if !self.cache_dirty { return; }
+        let out: String = self.name_cache.iter().map(|(id, (at, n))| format!("{} {} {}\n", id, at, n)).collect();
+        let tmp = self.dir.join("names-seen.txt.part");
+        if fs::write(&tmp, out).is_ok() && fs::rename(&tmp, self.dir.join("names-seen.txt")).is_ok() { self.cache_dirty = false; }
+    }
+    /// Write SavedLogs/<id>.names from the cache, in Riot's name-service shape, for the players the cache knows.
+    fn write_names_from_cache(&self, id: &str, subs: &[String]) -> bool {
+        let mut out = String::from("[");
+        for s in subs { if let Some((_, full)) = self.name_cache.get(s) {
+            let (g, t) = match full.rsplit_once('#') { Some((g, t)) => (g, t), None => (full.as_str(), "") };
+            if out.len() > 1 { out.push(','); }
+            out.push_str(&format!("{{\"Subject\":{},\"GameName\":{},\"TagLine\":{}}}", json_quote(s), json_quote(g), json_quote(t)));
+        } }
+        out.push(']');
+        if out.len() <= 2 { return false; }                               // cache had none of them after all
+        let tmp = self.dir.join("SavedLogs").join(format!("{}.names.part", id));
+        fs::write(&tmp, out).is_ok() && fs::rename(&tmp, self.names_of(id)).is_ok()
     }
     /// A new match waits up to a minute for its names, so they go to the site together; after that it goes without them.
     pub fn names_pending(&self, id: &str) -> bool { self.names.iter().any(|n| n.id == id && n.added.elapsed() < Duration::from_secs(60)) }
@@ -471,7 +622,7 @@ impl Collector {
         let mut files: Vec<(std::time::SystemTime, String)> = fs::read_dir(self.dir.join("SavedLogs")).ok()?.flatten().filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
             let id = name.strip_suffix(".json")?.to_string();
-            if !is_match_id(&id) || self.sent.contains(&id) || self.names_pending(&id) { return None; }
+            if !is_match_id(&id) || self.sent.contains(&id) || self.names_pending(&id) || self.later.get(&id).map(|l| l.1 > Instant::now()).unwrap_or(false) { return None; }
             let meta = e.metadata().ok()?;
             if meta.len() == 0 || meta.len() > MAX_MATCH_BYTES as u64 { return None; }
             Some((meta.modified().ok()?, id))
@@ -484,6 +635,11 @@ impl Collector {
             .find_map(|l| l.strip_prefix(id.as_str()).map(|r| r.trim().to_string())).filter(|s| is_match_id(s)).unwrap_or_default();
         Some((id, body, by))
     }
+    /// The site didn't take this match: offer the others first, and this one again later (2 minutes, then longer, up to an hour).
+    pub fn put_off(&mut self, id: &str) {
+        let n = self.later.get(id).map(|l| l.0).unwrap_or(0) + 1;
+        self.later.insert(id.to_string(), (n, Instant::now() + Duration::from_secs((60 << n.min(6)).min(3600))));
+    }
     /// The site has the match (or has no use for it): don't offer it again. The saved file stays.
     pub fn ack(&mut self, id: &str) {
         if !is_match_id(id) || !self.sent.insert(id.to_string()) { return; }
@@ -494,7 +650,13 @@ impl Collector {
 
 /// The on/off choice, kept in the app's data folder. Off until the person turns it on.
 pub fn is_on(dir: &Path) -> bool { fs::read_to_string(dir.join("collector.txt")).map(|s| s.trim() == "on").unwrap_or(false) }
-pub fn set_on(dir: &Path, on: bool) { let _ = fs::create_dir_all(dir); let _ = fs::write(dir.join("collector.txt"), if on { "on" } else { "off" }); }
+/// When the tracker was last switched on. An app updated while it was on starts counting from its first look.
+pub fn on_since(dir: &Path) -> u64 {
+    let f = dir.join("collector-since.txt");
+    if let Some(at) = fs::read_to_string(&f).ok().and_then(|s| s.trim().parse::<u64>().ok()) { return at; }
+    let now = epoch(); let _ = fs::write(f, now.to_string()); now
+}
+pub fn set_on(dir: &Path, on: bool) { let _ = fs::create_dir_all(dir); if on && !is_on(dir) { let _ = fs::write(dir.join("collector-since.txt"), epoch().to_string()); } let _ = fs::write(dir.join("collector.txt"), if on { "on" } else { "off" }); }
 }
 
 fn on_stratiq(url: &Url) -> bool {
@@ -510,6 +672,56 @@ fn allowed_inside(url: &Url) -> bool {
         }
         "about" | "blob" => true, // blank pages and in-page downloads
         _ => false,
+    }
+}
+
+/// A play from the Playbook: a page on ValoPlant.
+fn on_valoplant(url: &Url) -> bool {
+    url.scheme() == "https" && url.port().is_none() && url.username().is_empty() && url.password().is_none()
+        && matches!(url.host_str(), Some("valoplant.gg") | Some("www.valoplant.gg"))
+}
+/// Shows a play in one window attached to StratIQ (it stays above it, and closes with it), used again for the next play.
+/// It is an ordinary web page there: it gets nothing from this app. If the window can't be opened, the play opens in the browser.
+/// Runs on a thread of its own, because a window can't be made while another one is handling an event.
+/// Links that ask for a window of their own (Discord, for one) open in the person's browser. The app never opens extra windows for a page.
+fn in_browser(app: &tauri::AppHandle, url: &Url) -> tauri::webview::NewWindowResponse<tauri::Wry> {
+    if matches!(url.scheme(), "https" | "mailto") && desktop_request(url).is_none() {
+        let _ = app.opener().open_url(url.as_str(), None::<&str>);
+    }
+    tauri::webview::NewWindowResponse::Deny
+}
+fn show_play(app: tauri::AppHandle, url: Url) {
+    if let Some(w) = app.get_webview_window("play") {
+        if w.navigate(url.clone()).is_ok() {
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+            return;
+        }
+    }
+    let (links, links2) = (app.clone(), app.clone());
+    let mut b = WebviewWindowBuilder::new(&app, "play", WebviewUrl::External(url.clone()))
+        .title("ValoPlant")
+        .inner_size(1240.0, 780.0)
+        .min_inner_size(640.0, 480.0)
+        .center()
+        .on_new_window(move |u, _| in_browser(&links2, &u))
+        .on_navigation(move |u| {
+            if on_valoplant(u) || matches!(u.scheme(), "about" | "blob") {
+                return true;
+            }
+            if u.scheme() == "https" {
+                let _ = links.opener().open_url(u.as_str(), None::<&str>); // anything else goes to the browser
+            }
+            false
+        });
+    if let Some(main) = app.get_webview_window("main") {
+        b = match b.parent(&main) {
+            Ok(b) => b,
+            Err(_) => { let _ = app.opener().open_url(url.as_str(), None::<&str>); return; }
+        };
+    }
+    if b.build().is_err() {
+        let _ = app.opener().open_url(url.as_str(), None::<&str>);
     }
 }
 
@@ -532,25 +744,38 @@ fn set_update(state: &'static str, next: &str) {
 /// Looks for a newer StratIQ app. It is only downloaded and installed when the Update button was clicked; then the app restarts.
 /// Updates are signed: anything not signed with the StratIQ key is refused.
 async fn run_update(app: tauri::AppHandle, install: bool) {
-    if let Ok(mut u) = UPDATE.lock() {
-        if u.0 == "checking" || u.0 == "installing" {
+    let mut before;
+    let mut waited = 0;
+    loop {
+        before = UPDATE.lock().map(|u| u.clone()).unwrap_or(("idle", String::new()));
+        if before.0 == "installing" || (before.0 == "checking" && (!install || waited > 90)) {
             return; // one at a time
         }
+        if before.0 != "checking" {
+            break;
+        }
+        waited += 1; // Update was clicked during a check: it goes right after it
+        tokio_sleep(std::time::Duration::from_millis(500)).await;
+    }
+    if let Ok(mut u) = UPDATE.lock() {
         u.0 = if install { "installing" } else { "checking" };
     }
-    let Ok(updater) = app.updater() else { return set_update("error", "") };
+    // offline during a routine check: an update that was found earlier is still there
+    let failed = || if !install && before.0 == "available" { set_update("available", &before.1) } else { set_update("error", "") };
+    let Ok(updater) = app.updater_builder().timeout(std::time::Duration::from_secs(30)).build() else { return failed() };
     match updater.check().await {
-        Ok(Some(update)) => {
+        Ok(Some(mut update)) => {
             if !install {
                 return set_update("available", &update.version);
             }
+            update.timeout = Some(std::time::Duration::from_secs(900)); // a download that stalls ends in an error, not a spinner
             if update.download_and_install(|_, _| {}, || {}).await.is_ok() {
                 app.restart();
             }
             set_update("error", "");
         }
         Ok(None) => set_update("latest", ""),
-        Err(_) => set_update("error", ""),
+        Err(_) => failed(),
     }
 }
 
@@ -572,6 +797,7 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let handle = app.handle().clone();
+            let links = app.handle().clone();
             let data_dir = app.path().app_config_dir().unwrap_or_else(|_| std::env::temp_dir().join("StratIQ"));
             let acks: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let (dir_nav, acks_nav) = (data_dir.clone(), acks.clone());
@@ -580,7 +806,8 @@ fn main() {
                 .inner_size(1440.0, 900.0)
                 .min_inner_size(1024.0, 680.0)
                 .center()
-                .initialization_script("if (location.origin === 'https://stratiq.win' || location.origin === 'https://www.stratiq.win') window.__STRATIQ_DESKTOP__ = { collector: 1 };")
+                .initialization_script("if (location.origin === 'https://stratiq.win' || location.origin === 'https://www.stratiq.win') window.__STRATIQ_DESKTOP__ = { collector: 1, plays: 1 };")
+                .on_new_window(move |u, _| in_browser(&links, &u))
                 .on_navigation(move |url| {
                     if let Some(req) = desktop_request(url) {
                         if !ON_STRATIQ.load(std::sync::atomic::Ordering::Relaxed) {
@@ -591,6 +818,13 @@ fn main() {
                             "off" => collector::set_on(&dir_nav, false),
                             "update-check" | "update-install" => {
                                 tauri::async_runtime::spawn(run_update(handle.clone(), req == "update-install"));
+                            }
+                            "play" => {                                      // a play from the Playbook: play?u=<its ValoPlant address>
+                                let u = url.query_pairs().find(|(k, _)| k == "u").and_then(|(_, v)| v.parse::<Url>().ok());
+                                if let Some(u) = u.filter(on_valoplant) {
+                                    let app = handle.clone();
+                                    std::thread::spawn(move || show_play(app, u));
+                                }
                             }
                             other => {
                                 if let Some(id) = other.strip_prefix("ack/") {
@@ -660,6 +894,9 @@ fn main() {
                     }
                     if !on || offered.as_ref().map(|o| o.1.elapsed().as_secs() < 120).unwrap_or(false) {
                         continue; // one saved match at a time; offered again if the page hasn't confirmed it after two minutes
+                    }
+                    if let Some((id, _)) = offered.take() {
+                        col.put_off(&id);
                     }
                     if let Some((id, body, by)) = col.next_unsent() {
                         if let Some(names) = col.names_for(&id) {      // the players' Riot IDs go first, so the page files the match with them
