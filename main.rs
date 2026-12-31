@@ -5,7 +5,7 @@
 // The one other thing it does on this PC is the match collector below, and only after it is switched on in the app:
 // it saves the match report of games played here and hands the saved file to the StratIQ page. The page can ask for
 // these things, by "opening" an address the app catches before it goes anywhere: collector on, collector off, "got that match",
-// check for an update and install it. The page has no other access to this PC (no Tauri APIs are enabled for it).
+// start with Windows on or off, check for an update and install it. The page has no other access to this PC (no Tauri APIs are enabled for it).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::{Arc, Mutex};
@@ -659,6 +659,72 @@ pub fn on_since(dir: &Path) -> u64 {
 pub fn set_on(dir: &Path, on: bool) { let _ = fs::create_dir_all(dir); if on && !is_on(dir) { let _ = fs::write(dir.join("collector-since.txt"), epoch().to_string()); } let _ = fs::write(dir.join("collector.txt"), if on { "on" } else { "off" }); }
 }
 
+// ── Start with Windows ── off until it is switched on in Settings. It is the ordinary per-user list Windows shows under
+// Task Manager > Startup apps, so it can be turned off there too. The uninstaller removes the entry.
+const STARTUP_ARG: &str = "--startup";
+#[cfg(windows)]
+mod startup {
+    use std::ffi::c_void;
+    const HKCU: isize = 0x8000_0001u32 as i32 as isize;
+    const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const APPROVED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"; // where Task Manager keeps its own on/off
+    const NAME: &str = "StratIQ";
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegSetKeyValueW(key: isize, sub: *const u16, name: *const u16, kind: u32, data: *const c_void, len: u32) -> i32;
+        fn RegDeleteKeyValueW(key: isize, sub: *const u16, name: *const u16) -> i32;
+        fn RegGetValueW(key: isize, sub: *const u16, name: *const u16, flags: u32, kind: *mut u32, data: *mut c_void, len: *mut u32) -> i32;
+    }
+    fn w(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
+    fn command() -> Option<String> { Some(format!("\"{}\" {}", std::env::current_exe().ok()?.to_str()?, super::STARTUP_ARG)) }
+    fn entry() -> Option<String> {
+        let mut buf = [0u16; 2048];
+        let mut len = (buf.len() * 2) as u32; // in bytes
+        let ok = unsafe { RegGetValueW(HKCU, w(RUN).as_ptr(), w(NAME).as_ptr(), 0x2, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) } == 0; // 0x2: text only
+        ok.then(|| String::from_utf16_lossy(&buf[..(len as usize / 2).min(buf.len())]).trim_end_matches('\0').to_string())
+    }
+    fn blocked() -> bool {
+        let mut buf = [0u8; 64];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { RegGetValueW(HKCU, w(APPROVED).as_ptr(), w(NAME).as_ptr(), 0x8, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) } == 0; // 0x8: bytes only
+        ok && len > 0 && buf[0] & 1 == 1
+    }
+    pub fn is_on() -> bool { entry().is_some() && !blocked() }
+    pub fn set(on: bool) {
+        unsafe {
+            if on {
+                let Some(cmd) = command() else { return };
+                let v = w(&cmd);
+                RegSetKeyValueW(HKCU, w(RUN).as_ptr(), w(NAME).as_ptr(), 1, v.as_ptr().cast(), (v.len() * 2) as u32);
+                RegDeleteKeyValueW(HKCU, w(APPROVED).as_ptr(), w(NAME).as_ptr()); // switched on here after being turned off in Task Manager
+            } else {
+                RegDeleteKeyValueW(HKCU, w(RUN).as_ptr(), w(NAME).as_ptr());
+            }
+        }
+    }
+    /// If the app was installed somewhere else since, point the entry at where it is now. Leaves an "off" from Task Manager alone.
+    pub fn refresh() { if is_on() && entry() != command() { set(true); } }
+}
+#[cfg(not(windows))]
+mod startup {
+    pub fn is_on() -> bool { false }
+    pub fn set(_on: bool) {}
+    pub fn refresh() {}
+}
+/// At sign-in the network is often not up yet, and the window would be left on an error page: once StratIQ can be reached, open it again.
+fn reload_when_online(app: tauri::AppHandle) {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let reach = || ("stratiq.win", 443).to_socket_addrs().ok().map(|mut a| a.any(|a| TcpStream::connect_timeout(&a, std::time::Duration::from_secs(4)).is_ok())).unwrap_or(false);
+    if reach() { return; }
+    for _ in 0..720 { // up to an hour
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if reach() {
+            if let (Some(w), Ok(u)) = (app.get_webview_window("main"), START_URL.parse()) { let _ = w.navigate(u); }
+            return;
+        }
+    }
+}
+
 fn on_stratiq(url: &Url) -> bool {
     url.scheme() == "https" && url.port().is_none() && url.username().is_empty() && url.password().is_none()
         && matches!(url.host_str(), Some("stratiq.win") | Some("www.stratiq.win"))
@@ -801,11 +867,20 @@ fn main() {
             let data_dir = app.path().app_config_dir().unwrap_or_else(|_| std::env::temp_dir().join("StratIQ"));
             let acks: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let (dir_nav, acks_nav) = (data_dir.clone(), acks.clone());
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(START_URL.parse().expect("valid start URL")))
+            // opened by Windows at sign-in: wait minimized in the taskbar. Not after an update, which restarts the app the way it was started.
+            let updated = std::fs::remove_file(data_dir.join("updating.txt")).is_ok();
+            let quiet = std::env::args().any(|a| a == STARTUP_ARG);
+            startup::refresh();
+            if quiet {
+                let app = app.handle().clone();
+                std::thread::spawn(move || reload_when_online(app));
+            }
+            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(START_URL.parse().expect("valid start URL")))
                 .title("StratIQ")
                 .inner_size(1440.0, 900.0)
                 .min_inner_size(1024.0, 680.0)
                 .center()
+                .focused(!quiet || updated)
                 .initialization_script("if (location.origin === 'https://stratiq.win' || location.origin === 'https://www.stratiq.win') window.__STRATIQ_DESKTOP__ = { collector: 1, plays: 1 };")
                 .on_new_window(move |u, _| in_browser(&links, &u))
                 .on_navigation(move |url| {
@@ -816,7 +891,13 @@ fn main() {
                         match req.as_str() {
                             "on" => collector::set_on(&dir_nav, true),
                             "off" => collector::set_on(&dir_nav, false),
+                            "startup-on" => startup::set(true),
+                            "startup-off" => startup::set(false),
                             "update-check" | "update-install" => {
+                                if req == "update-install" {
+                                    let _ = std::fs::create_dir_all(&dir_nav);
+                                    let _ = std::fs::write(dir_nav.join("updating.txt"), "1");
+                                }
                                 tauri::async_runtime::spawn(run_update(handle.clone(), req == "update-install"));
                             }
                             "play" => {                                      // a play from the Playbook: play?u=<its ValoPlant address>
@@ -856,6 +937,9 @@ fn main() {
                     false
                 })
                 .build()?;
+            if quiet && !updated {
+                let _ = window.minimize();
+            }
 
             // the collector: every few seconds, and only while it is switched on
             let (handle_bg, dir_bg, acks_bg) = (app.handle().clone(), data_dir, acks);
@@ -888,6 +972,7 @@ fn main() {
                     }
                     let state = format!("window.stratiqDesktop&&window.stratiqDesktop.state({{on:{},status:'{}',saved:{}}})", on, status, col.saved);
                     let _ = win.eval(state.as_str());
+                    let _ = win.eval(format!("window.stratiqDesktop&&window.stratiqDesktop.startup&&window.stratiqDesktop.startup({})", startup::is_on()).as_str());
                     if let Ok(u) = UPDATE.lock() {
                         let js = format!("window.stratiqDesktop&&window.stratiqDesktop.app&&window.stratiqDesktop.app({{version:'{}',update:'{}',next:'{}'}})", handle_bg.package_info().version, u.0, u.1);
                         let _ = win.eval(js.as_str());
